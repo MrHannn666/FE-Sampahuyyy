@@ -108,6 +108,7 @@ export default function KioskContent() {
   const streamRef = useRef<MediaStream | null>(null);
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraError, setCameraError] = useState('');
+  const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
 
   const stopCamera = useCallback(() => {
     streamRef.current?.getTracks().forEach((track) => track.stop());
@@ -118,7 +119,8 @@ export default function KioskContent() {
 
   useEffect(() => stopCamera, [stopCamera]);
 
-  const startCamera = async () => {
+  const startCamera = async (mode: 'environment' | 'user' = facingMode) => {
+    stopCamera();
     setCameraError('');
     if (!navigator.mediaDevices?.getUserMedia) {
       setCameraError('Kamera tidak didukung di perangkat ini. Mode simulasi dipakai.');
@@ -126,7 +128,7 @@ export default function KioskContent() {
     }
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } },
+        video: { facingMode: mode, width: { ideal: 1280 }, height: { ideal: 720 } },
         audio: false,
       });
       streamRef.current = stream;
@@ -137,6 +139,14 @@ export default function KioskContent() {
       setCameraActive(true);
     } catch {
       setCameraError('Akses kamera ditolak atau tidak tersedia. Mode simulasi dipakai.');
+    }
+  };
+
+  const toggleFacingMode = async () => {
+    const nextMode: 'environment' | 'user' = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(nextMode);
+    if (cameraActive) {
+      await startCamera(nextMode);
     }
   };
 
@@ -196,37 +206,48 @@ export default function KioskContent() {
     }
   };
 
-  // ---------- Langkah 2: scan sampah → klasifikasi ----------
+  // ---------- Langkah 2: scan sampah (manual trigger) ----------
+
+  const handleScan = async () => {
+    if (!machine || !operational || !jwt) return;
+    setBusy(true);
+    setScanError('');
+
+    try {
+      const frameData = captureFrame();
+      const imageBlob = frameData
+        ? dataURLtoBlob(frameData)
+        : new Blob([], { type: 'image/jpeg' });
+
+      const scanRes = await scanImage(jwt, imageBlob);
+      setScanResult(scanRes);
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Gagal memindai sampah. Coba lagi.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // ---------- Langkah 3: withdrawal via Midtrans ----------
 
-  const handleDispose = async () => {
-    if (!machine || !operational || !ewallet || !phoneLocal || !jwt) return;
+  const handleWithdraw = async () => {
+    if (!machine || !operational || !ewallet || !phoneLocal || !jwt || !scanResult) return;
     setBusy(true);
     setScanError('');
     setWithdrawalError('');
 
     try {
-      // 2a. Capture gambar & kirim ke /api/scan
-      const frameData = captureFrame();
-      const imageBlob = frameData
-        ? dataURLtoBlob(frameData)
-        : new Blob([], { type: 'image/jpeg' }); // fallback jika kamera mati
-
-      const scanRes = await scanImage(jwt, imageBlob);
-      setScanResult(scanRes);
-
-      // 2b. Langsung ajukan withdrawal ke /api/withdrawals
       const withdrawRes = await createWithdrawal(jwt, {
-        organic_value: scanRes.organic_value,
-        non_organic_value: scanRes.non_organic_value,
+        organic_value: scanResult.organic_value,
+        non_organic_value: scanResult.non_organic_value,
         jenis_pembayaran: ewallet,
         no_telp: phoneLocal,
-        scan_id: scanRes.scan_id,
+        scan_id: scanResult.scan_id,
       });
       setWithdrawalResult(withdrawRes);
 
       const resolvedClass: Classification =
-        scanRes.organic_value > scanRes.non_organic_value ? 'organik' : 'non-organik';
+        scanResult.organic_value > scanResult.non_organic_value ? 'organik' : 'non-organik';
       addTransaction({
         id: generateTransactionId(),
         time: new Date().toISOString(),
@@ -243,7 +264,7 @@ export default function KioskContent() {
       stopCamera();
       setStep('result');
     } catch (err) {
-      setScanError(err instanceof Error ? err.message : 'Terjadi kesalahan. Coba lagi.');
+      setScanError(err instanceof Error ? err.message : 'Gagal memproses saldo. Coba lagi.');
     } finally {
       setBusy(false);
     }
@@ -380,7 +401,7 @@ export default function KioskContent() {
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div style={{ fontSize: 12, fontFamily: mono, color: '#a7f3d0', display: 'flex', justifyContent: 'space-between' }}>
               <span>{ewallet} • {maskPhone(phoneLocal)}</span>
-              <button type="button" onClick={() => { stopCamera(); setStep('wallet'); setJwt(null); }} style={{ ...secondaryButton, padding: '2px 10px', fontSize: 11 }} disabled={busy}>
+              <button type="button" onClick={() => { stopCamera(); setStep('wallet'); setJwt(null); setScanResult(null); }} style={{ ...secondaryButton, padding: '2px 10px', fontSize: 11 }} disabled={busy}>
                 Ubah
               </button>
             </div>
@@ -395,15 +416,42 @@ export default function KioskContent() {
                 ref={videoRef}
                 muted
                 playsInline
-                style={{ width: '100%', height: '100%', objectFit: 'cover', display: cameraActive ? 'block' : 'none' }}
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  objectFit: 'cover',
+                  display: cameraActive ? 'block' : 'none',
+                  transform: facingMode === 'user' ? 'scaleX(-1)' : 'none',
+                }}
               />
+              {cameraActive && (
+                <button
+                  type="button"
+                  onClick={toggleFacingMode}
+                  disabled={busy}
+                  style={{
+                    ...secondaryButton,
+                    position: 'absolute',
+                    top: 10,
+                    right: 10,
+                    background: 'rgba(2, 44, 34, 0.8)',
+                    padding: '6px 10px',
+                    fontSize: 11,
+                  }}
+                >
+                  🔄 {facingMode === 'environment' ? 'Kamera Belakang' : 'Kamera Depan'}
+                </button>
+              )}
               {!cameraActive && (
                 <div style={{ textAlign: 'center', padding: 16, fontSize: 13, color: '#a7f3d0' }}>
                   <div style={{ fontSize: 40, marginBottom: 6 }}>🗑</div>
-                  Masukkan sampah ke mesin, lalu tekan tombol di bawah.
-                  <div style={{ marginTop: 12 }}>
-                    <button type="button" onClick={startCamera} style={secondaryButton} disabled={busy}>
+                  Masukkan sampah ke mesin, lalu tekan tombol Scan di bawah.
+                  <div style={{ marginTop: 12, display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+                    <button type="button" onClick={() => startCamera()} style={secondaryButton} disabled={busy}>
                       📷 Aktifkan kamera
+                    </button>
+                    <button type="button" onClick={toggleFacingMode} style={secondaryButton} disabled={busy}>
+                      🔄 {facingMode === 'environment' ? 'Kamera Belakang' : 'Kamera Depan'}
                     </button>
                   </div>
                 </div>
@@ -414,9 +462,27 @@ export default function KioskContent() {
             {cameraError && <Notice tone="warn">{cameraError}</Notice>}
             {scanError && <Notice tone="error">{scanError}</Notice>}
 
-            <button type="button" onClick={handleDispose} disabled={busy || !operational} style={{ ...primaryButton, opacity: busy || !operational ? 0.6 : 1 }}>
-              {busy ? 'MENGKLASIFIKASI & MEMPROSES SALDO...' : 'Sampah sudah dimasukkan'}
-            </button>
+            {scanResult && (
+              <div style={{ padding: '12px 14px', borderRadius: 10, background: 'rgba(16, 185, 129, 0.15)', border: '1px solid rgba(52, 211, 153, 0.35)', fontSize: 12, fontFamily: mono }}>
+                <div style={{ color: '#6ee7b7', fontWeight: 700, marginBottom: 4 }}>HASIL SCAN</div>
+                <div>Organik: {scanResult.organic_value} • Non-organik: {scanResult.non_organic_value}</div>
+              </div>
+            )}
+
+            {!scanResult ? (
+              <button type="button" onClick={handleScan} disabled={busy || !operational} style={{ ...primaryButton, opacity: busy || !operational ? 0.6 : 1 }}>
+                {busy ? 'MEMINDAI SAMPAH...' : '🔍 Scan Sampah'}
+              </button>
+            ) : (
+              <div style={{ display: 'flex', gap: 10 }}>
+                <button type="button" onClick={handleScan} disabled={busy || !operational} style={{ ...secondaryButton, flex: 1 }}>
+                  Scan Ulang
+                </button>
+                <button type="button" onClick={handleWithdraw} disabled={busy || !operational} style={{ ...primaryButton, flex: 2, opacity: busy || !operational ? 0.6 : 1 }}>
+                  {busy ? 'MEMPROSES SALDO...' : 'Kirim Saldo →'}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
